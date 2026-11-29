@@ -34,7 +34,7 @@ docker compose up -d --build
 docker compose logs -f   # look for "NetPanel on http://0.0.0.0:8080"
 ```
 
-Open `http://<server-ip>:8080` (for example `http://192.168.1.61:8080`) and sign in with `APP_PASSWORD`. Each browser stays signed in for a year (`SESSION_DAYS`). On a phone, use *Add to Home screen*. Use **⋮ → Sign out other devices** if a device you signed in on is lost.
+Open `http://<server-ip>:8080` (for example `http://192.168.1.10:8080`) and sign in with `APP_PASSWORD`. Each browser stays signed in for a year (`SESSION_DAYS`). On a phone, use *Add to Home screen*. Use **⋮ → Sign out other devices** if a device you signed in on is lost.
 
 To update: copy the new files over, then run `docker compose up -d --build`. Device names are kept in the `netpanel-data` volume.
 

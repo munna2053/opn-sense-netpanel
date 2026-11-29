@@ -275,7 +275,7 @@ function HostEditor({ host, onClose, onSaved }) {
         </select>
       <//>
       <${Field} label="Points to">
-        <input class="mono" value=${f.server} placeholder="192.168.1.61" list="np-device-ips" onInput=${(e) => set({ server: e.target.value })} />
+        <input class="mono" value=${f.server} placeholder="192.168.1.10" list="np-device-ips" onInput=${(e) => set({ server: e.target.value })} />
         <datalist id="np-device-ips">${devices.map((c) => html`<option value=${c.ip} key=${c.mac}>${clientLabel(c)}</option>`)}</datalist>
       <//>
     </div>
