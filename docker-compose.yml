@@ -6,7 +6,9 @@ services:
     restart: unless-stopped
     env_file: .env
     ports:
-      - "4646:8080"
+      # HOST_PORT (from .env, default 4646) is the port you open in the browser.
+      # It forwards to 8080 inside the container, so keep PORT=8080 in .env.
+      - "${HOST_PORT:-4646}:8080"
     volumes:
       # device names, first/last-seen times and the session signing key
       - netpanel-data:/app/data

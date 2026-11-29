@@ -31,10 +31,10 @@ cd netpanel
 cp .env.example .env
 nano .env            # set OPNSENSE_KEY / OPNSENSE_SECRET and APP_PASSWORD
 docker compose up -d --build
-docker compose logs -f   # look for "NetPanel on http://0.0.0.0:8080"
+docker compose logs -f   # look for "NetPanel on http://0.0.0.0:8080" (the port inside the container)
 ```
 
-Open `http://<server-ip>:8080` (for example `http://192.168.1.10:8080`) and sign in with `APP_PASSWORD`. Each browser stays signed in for a year (`SESSION_DAYS`). On a phone, use *Add to Home screen*. Use **⋮ → Sign out other devices** if a device you signed in on is lost.
+Open `http://<server-ip>:4646` (for example `http://192.168.1.10:4646`) and sign in with `APP_PASSWORD`. Each browser stays signed in for a year (`SESSION_DAYS`). On a phone, use *Add to Home screen*. Use **⋮ → Sign out other devices** if a device you signed in on is lost.
 
 To update: copy the new files over, then run `docker compose up -d --build`. Device names are kept in the `netpanel-data` volume.
 
@@ -75,7 +75,8 @@ NetPanel has no generic pass-through to OPNsense. The browser can only reach the
 | `OPNSENSE_VERIFY_TLS` | `false` | OPNsense uses a self-signed certificate by default (`OPNSENSE_CA_FILE` to pin one) |
 | `APP_PASSWORD` | – | required, at least 8 characters |
 | `SESSION_DAYS` | `365` | |
-| `PORT` | `8080` | |
+| `HOST_PORT` | `4646` | port you open in the browser with Docker; change it here, not in `docker-compose.yml` |
+| `PORT` | `8080` | port the app listens on; keep `8080` under Docker, since the port mapping and healthcheck expect it |
 | `LAN_INTERFACES` | auto | OPNsense interface ids holding devices, e.g. `lan,opt3` |
 | `ENFORCE_ALIAS` | `Restricted_Devices` | MAC alias used by the force-DNS rules |
 | `NO_INTERNET_ALIAS` | `NetPanel_NoInternet` | created, together with its rule, the first time you pause a device |
