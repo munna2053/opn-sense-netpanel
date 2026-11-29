@@ -1,0 +1,18 @@
+services:
+  netpanel:
+    build: .
+    image: netpanel:latest
+    container_name: netpanel
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "4646:8080"
+    volumes:
+      # device names, first/last-seen times and the session signing key
+      - netpanel-data:/app/data
+      # The OPNsense apikey.txt, for OPNSENSE_APIKEY_FILE=./secrets/apikey.txt in .env.
+      # Mounted (not copied) so the key never ends up inside the image.
+      - ./secrets:/app/secrets:ro
+
+volumes:
+  netpanel-data:
