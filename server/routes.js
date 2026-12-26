@@ -10,7 +10,7 @@ export function apiRouter(a) {
 
   // Clients
   r.patch('/clients/:mac', (req, res) => res.json(a.updateClient(req.params.mac, req.body)));
-  r.delete('/clients/:mac', (req, res) => res.json(a.forgetClient(req.params.mac)));
+  r.delete('/clients/:mac', async (req, res) => res.json(await a.forgetClient(req.params.mac)));
   r.put('/clients/:mac/reservation', async (req, res) => res.json(await a.setReservation(req.params.mac, req.body)));
   r.delete('/clients/:mac/reservation', async (req, res) => res.json(await a.deleteReservation(req.params.mac)));
   r.put('/clients/:mac/policies/:uuid', async (req, res) =>
@@ -18,6 +18,9 @@ export function apiRouter(a) {
   );
   r.put('/clients/:mac/internet', async (req, res) =>
     res.json(await a.setPaused(req.params.mac, bool(req.body?.paused), { disconnect: req.body?.disconnect !== false })),
+  );
+  r.put('/clients/:mac/known', async (req, res) =>
+    res.json(await a.setKnown(req.params.mac, bool(req.body?.known), { disconnect: req.body?.disconnect !== false })),
   );
   r.post('/clients/:mac/fix', async (req, res) => res.json(await a.fixClient(req.params.mac)));
   r.post('/clients/:mac/disconnect', async (req, res) => res.json(await a.disconnectClient(req.params.mac)));
@@ -30,6 +33,12 @@ export function apiRouter(a) {
   r.put('/blocking/:uuid/enabled', async (req, res) => res.json(await a.setPolicyEnabled(req.params.uuid, bool(req.body?.enabled))));
   r.post('/blocking/:uuid/domains', async (req, res) => res.json(await a.addPolicyDomains(req.params.uuid, req.body?.domains)));
   r.delete('/blocking/:uuid', async (req, res) => res.json(await a.deletePolicy(req.params.uuid)));
+
+  // Access: who can reach what (firewall rules + their aliases), known devices only
+  r.get('/access', async (req, res) => res.json(await a.accessInfo()));
+  r.put('/access/known-only', async (req, res) => res.json(await a.setKnownOnly(req.body)));
+  r.post('/access/rules', async (req, res) => res.json(await a.saveAccess(null, req.body)));
+  r.put('/access/rules/:uuid', async (req, res) => res.json(await a.saveAccess(req.params.uuid, req.body)));
 
   // Firewall rules
   r.get('/firewall', async (req, res) => res.json(await a.firewallInfo()));

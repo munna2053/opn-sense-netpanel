@@ -81,6 +81,11 @@ export class OPNsense {
     });
   }
 
+  /** Drop unused keep-alive connections, e.g. after a state reset that may have cut them. */
+  closeIdle() {
+    for (const s of Object.values(this.agent.freeSockets).flat()) s.destroy();
+  }
+
   get(p, o) {
     return this.request('GET', p, null, o);
   }

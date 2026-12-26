@@ -1,5 +1,21 @@
 import { options } from './opnsense.js';
-import { parsePolicies, parseAliases, normalizeRule, isUserRule, isDefaultAllow, PRESETS } from './model.js';
+import {
+  parsePolicies,
+  parseAliases,
+  normalizeRule,
+  isUserRule,
+  isDefaultAllow,
+  parseAccess,
+  accessKind,
+  accessReach,
+  isAccessAlias,
+  isKnownOnlyRule,
+  macListed,
+  SUBJECT_PREFIX,
+  ONLY_PREFIX,
+  FIREWALL_ALIAS,
+  PRESETS,
+} from './model.js';
 import {
   httpError,
   createMutex,
@@ -8,12 +24,18 @@ import {
   isCidr4,
   isIPv6,
   cidrContains,
+  cidrNetwork,
+  ipRange,
+  tidyNet,
+  netsOverlap,
   normDomain,
+  normHost,
   ALIAS_NAME_RE,
   hostLabel,
   isPort,
   uniq,
   asArray,
+  intToIp,
 } from './util.js';
 
 const UUID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
@@ -32,6 +54,10 @@ export const ALIAS_TYPES = [
 ];
 
 const DOH_RESOLVERS = ['8.8.8.8', '8.8.4.4', '1.1.1.1', '1.0.0.1', '1.1.1.2', '1.0.0.2', '1.1.1.3', '1.0.0.3', '9.9.9.9', '149.112.112.112', '208.67.222.222', '208.67.220.220', '94.140.14.14', '94.140.15.15', '45.90.28.0/24', '45.90.30.0/24'];
+
+// Everything that is not "the internet": private, loopback, link-local and multicast ranges.
+const LOCAL_NETS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16', '224.0.0.0/4', '255.255.255.255', 'fc00::/7', 'fe80::/10', 'ff00::/8'];
+const LOCAL_NETS_ALIAS = 'NetPanel_LocalNets';
 
 export function createActions({ opn, config, store, poller }) {
   const lock = createMutex();
@@ -106,7 +132,17 @@ export function createActions({ opn, config, store, poller }) {
   async function killStates(ip) {
     if (!isIPv4(ip)) return 0;
     const r = await opn.post('diagnostics/firewall/kill_states', { filter: ip });
+    opn.closeIdle(); // our own connection may have been one of them
     return Number(r?.dropped_states) || 0;
+  }
+
+  /** Same for a list of addresses and ranges. OPNsense's filter takes single IPs only, so ranges are resolved to the devices in them. */
+  async function killStatesIn(nets) {
+    const online = snap().clients.filter((c) => c.status !== 'offline').map((c) => c.ip);
+    const ips = uniq([...nets.filter(isIPv4), ...online.filter((ip) => nets.some((n) => netsOverlap(n, ip)))]);
+    let dropped = 0;
+    for (const ip of ips) dropped += await killStates(ip);
+    return dropped;
   }
 
   /* ---------------------------------------------------------------- aliases */
@@ -144,6 +180,24 @@ export function createActions({ opn, config, store, poller }) {
       (ch.created ||= []).push(uuid);
     }
   }
+
+  /**
+   * OPNsense's "network" aliases take ranges but no host names, "host" aliases the reverse.
+   * Host aliases do accept "first-last", so ranges are written that way when a list has both.
+   */
+  function addressAlias(list) {
+    const hasNames = list.some((x) => !ipRange(x) && !isIPv6(x) && x !== FIREWALL_ALIAS);
+    if (!hasNames) return { type: list.some((x) => x.includes('/') || x.includes('-')) ? 'network' : 'host', content: list };
+    if (list.some((x) => isIPv6(x) && x.includes('/'))) throw httpError(400, 'IPv6 networks and host names cannot be combined in one list');
+    const spelled = (x) => {
+      const r = x.includes('/') && ipRange(x);
+      return r ? `${intToIp(r[0])}-${intToIp(r[1])}` : x;
+    };
+    return { type: 'host', content: list.map(spelled) };
+  }
+
+  /** What an alias resolves to in the running firewall. */
+  const aliasTable = async (name) => ((await opn.get(`firewall/alias_util/list/${encodeURIComponent(name)}`)).rows || []).map((r) => r.ip).filter(Boolean);
 
   async function undoCreated(ch) {
     for (const uuid of ch.created || []) await opn.mutate(`firewall/alias/del_item/${uuid}`).catch(() => {});
@@ -288,13 +342,21 @@ export function createActions({ opn, config, store, poller }) {
   }
 
   function forgetClient(mac) {
-    const c = findClient(mac);
-    if (c.status !== 'offline') throw httpError(400, 'Only offline devices can be forgotten.');
-    if (c.reservation) throw httpError(400, 'Remove the IP reservation first.');
-    delete store.data.devices[c.mac];
-    store.saveNow();
-    poller.invalidate();
-    return { ok: true };
+    return lock(async () => {
+      const c = findClient(mac);
+      if (c.status !== 'offline') throw httpError(400, 'Only offline devices can be forgotten.');
+      if (c.reservation) throw httpError(400, 'Remove the IP reservation first.');
+      // A forgotten device is a new device again, so it must not keep its internet permission.
+      if (c.known) {
+        await dropKnown(c, await knownState());
+        await apply({ alias: true });
+        await poller.refresh();
+      }
+      delete store.data.devices[c.mac];
+      store.saveNow();
+      poller.invalidate();
+      return { ok: true };
+    });
   }
 
   function setReservation(mac, body = {}) {
@@ -317,9 +379,14 @@ export function createActions({ opn, config, store, poller }) {
       } else {
         await addReservationRow(c.mac, ip, hostLabel(body.hostname ?? (c.name || c.hostname)));
       }
-      // Keep block rules pointing at the device's new address.
+      // Keep access and block rules pointing at the device's new address.
       const oldIp = c.reservation?.ip || c.ip;
       if (oldIp && oldIp !== ip) {
+        for (const a of await aliasRows()) {
+          if (!isAccessAlias(a.name) || !a.content.includes(oldIp)) continue;
+          await opn.mutate(`firewall/alias/set_item/${a.uuid}`, { alias: { content: uniq(a.content.map((x) => (x === oldIp ? ip : x))).join('\n') } });
+          ch.alias = true;
+        }
         for (const p of parsePolicies(await opn.get('unbound/settings/get'))) {
           if (p.mode !== 'selected' || !p.nets.some((n) => n === oldIp || n === `${oldIp}/32`)) continue;
           const next = uniq(p.nets.map((n) => (n === oldIp || n === `${oldIp}/32` ? `${ip}/32` : n)));
@@ -338,6 +405,8 @@ export function createActions({ opn, config, store, poller }) {
       const c = findClient(mac);
       if (!c.reservation) return { ok: true };
       if (c.policies.length) throw httpError(409, 'This device is in a block rule, which needs a fixed IP. Remove it from the block rule first.');
+      const access = parseAccess(await userRules(), await aliasRows()).find((a) => [...a.subject, ...a.only].includes(c.reservation.ip));
+      if (access) throw httpError(409, `This device is in the access rule "${access.name}", which needs a fixed IP. Remove it from that rule first.`);
       await opn.mutate(`dnsmasq/settings/del_host/${c.reservation.uuid}`);
       await apply({ dhcp: true });
       await poller.refresh();
@@ -711,12 +780,17 @@ export function createActions({ opn, config, store, poller }) {
     const rows = r.rows || [];
     const rules = rows.filter(isUserRule).map(normalizeRule).sort((a, b) => a.sequence - b.sequence);
     return {
-      rules,
+      rules: rules.map((x) => ({ ...x, access: accessKind(x) || (isKnownOnlyRule(x, config.knownAlias) ? 'known' : null) })),
       system: rows
         .filter((x) => !isUserRule(x))
         .map((x) => ({ uuid: x.uuid, action: x.action || 'pass', description: x.description || '', interface: x.interface || '', direction: x.direction || '' })),
       interfaces: poller.state.ifaces.filter((i) => i.id !== 'lo0').map((i) => ({ id: i.id, label: i.label })),
-      aliases: aliases.filter((a) => !a.system || a.type === 'external').map(({ name, type, description, content }) => ({ name, type, description, content })),
+      aliases: aliases.filter((a) => !a.system || a.type === 'external').map(({ name, type, description, content }) => ({
+        name,
+        type,
+        description,
+        content: name.startsWith('NP_') && type === 'host' ? content.map(tidyNet) : content,
+      })),
       lan: lanIds(),
       noInternetAlias: config.noInternetAlias,
       enforceAlias: config.enforceAlias,
@@ -749,12 +823,12 @@ export function createActions({ opn, config, store, poller }) {
         const list = uniq(String(e.address || '').split(/[\s,;]+/).filter(Boolean));
         if (!list.length) throw httpError(400, `Enter a ${kind} address`);
         for (const a of list) {
-          if (!isCidr4(a) && !isIPv6(a) && !normDomain(a)) throw httpError(400, `${a} is not an IP address, network or host name`);
+          if (!ipRange(a) && !isIPv6(a) && !normHost(a)) throw httpError(400, `${a} is not an IP address, network or host name`);
         }
         if (list.length === 1 && (isCidr4(list[0]) || isIPv6(list[0]))) return { net: list[0], not };
-        const type = list.some((a) => a.includes('/')) ? 'network' : 'host';
+        const { type, content } = addressAlias(list);
         const name = reuse(['host', 'network']) || uniqueAliasName(`NP_${kind === 'source' ? 'From' : 'To'}_${desc}`, aliases);
-        await upsertAlias(name, type, list, `NetPanel: addresses for rule "${desc}"`, aliases, ch);
+        await upsertAlias(name, type, content, `NetPanel: addresses for rule "${desc}"`, aliases, ch);
         ch.alias = true;
         return { net: name, not };
       }
@@ -874,9 +948,18 @@ export function createActions({ opn, config, store, poller }) {
   function setRuleEnabled(uuid, enabled) {
     checkUuid(uuid);
     return lock(async () => {
-      await opn.mutate(`firewall/filter/set_rule/${uuid}`, { rule: { enabled: enabled ? '1' : '0' } });
-      await apply({ filter: true });
-      return { ok: true };
+      const [rules, aliases] = await Promise.all([userRules(), aliasRows()]);
+      const rule = rules.find((r) => r.uuid === uuid);
+      if (!rule) throw httpError(404, 'Rule not found');
+      if (enabled && isKnownOnlyRule(rule, config.knownAlias)) await enableKnownOnly(rules);
+      else {
+        await opn.mutate(`firewall/filter/set_rule/${uuid}`, { rule: { enabled: enabled ? '1' : '0' } });
+        await apply({ filter: true });
+      }
+      const access = enabled && parseAccess([rule], aliases)[0];
+      const dropped = access ? await killStatesIn(access.subject) : 0;
+      await poller.refresh();
+      return { ok: true, dropped };
     });
   }
 
@@ -914,7 +997,214 @@ export function createActions({ opn, config, store, poller }) {
       await opn.mutate(`firewall/filter/del_rule/${uuid}`);
       const aliasChanged = await cleanupAliases([existing.source.net, existing.destination.net, existing.destination.port]);
       await apply({ alias: aliasChanged, filter: true });
+      await poller.refresh();
       return { ok: true };
+    });
+  }
+
+  /* ================================================================ access */
+
+  const lanNets = () =>
+    poller.state.ifaces
+      .filter((i) => lanIds().includes(i.id))
+      .flatMap((i) => i.nets.map((n) => ({ id: i.id, label: i.label, ip: n.split('/')[0], net: cidrNetwork(n) })))
+      .filter((l) => l.net);
+
+  async function knownState() {
+    const [rules, aliases] = await Promise.all([userRules(), aliasRows()]);
+    const rule = rules.find((r) => isKnownOnlyRule(r, config.knownAlias));
+    return { rules, aliases, rule, on: !!rule?.enabled, macs: aliases.find((a) => a.name === config.knownAlias)?.content || [] };
+  }
+
+  async function accessInfo() {
+    const { rules, aliases, rule, on, macs } = await knownState();
+    const { clients } = snap();
+    const lan = lanNets();
+    const byReservation = new Map(clients.filter((c) => c.reservation).map((c) => [c.reservation.ip, c.mac]));
+    const split = (nets) => ({
+      devices: uniq(nets.map((n) => byReservation.get(n)).filter(Boolean)),
+      addresses: nets.filter((n) => !byReservation.has(n)),
+    });
+    return {
+      rules: parseAccess(rules, aliases).map((a) => ({
+        uuid: a.uuid, kind: a.kind, name: a.name, enabled: a.enabled, log: a.log, firewall: a.firewall,
+        subject: split(a.subject),
+        only: split(a.only),
+        ...accessReach(a, lan),
+      })),
+      known: {
+        enabled: on,
+        macs,
+        // Networks added to OPNsense after the rule was made are not covered until it is saved again.
+        missing: rule ? uniq(lan.filter((l) => !rule.interfaces.includes(l.id)).map((l) => l.label)) : [],
+      },
+      lan: lan.map(({ label, net }) => ({ label, net })),
+      ipv6: poller.state.ifaces.some((i) => lanIds().includes(i.id) && i.ipv6),
+    };
+  }
+
+  function accessSide(side, what, { names = false } = {}) {
+    const devices = uniq(asArray(side?.devices).map(normMac).filter(Boolean)).map(findClient);
+    const addresses = uniq(
+      asArray(side?.addresses)
+        .flatMap((s) => String(s).split(/[\s,;]+/))
+        .filter(Boolean)
+        .map((s) => {
+          const r = ipRange(s);
+          if (r && r[1] - r[0] === 2 ** 32 - 1) throw httpError(400, `${s} means every address. Enter a smaller range.`);
+          const v = r ? tidyNet(s) : names && normHost(s);
+          if (!v) throw httpError(400, `${s} is not an IPv4 address or range like 192.168.1.0/28${names ? ', or a host name' : ''}`);
+          return v;
+        }),
+    );
+    if (!devices.length && !addresses.length) throw httpError(400, `Pick at least one device or address ${what}`);
+    return { devices, addresses };
+  }
+
+  async function ensureFirewallAlias(aliases, ch) {
+    const content = uniq([...lanNets().map((l) => l.ip), '127.0.0.1']); // 127.0.0.1: where redirected DNS ends up
+    const a = aliases.find((x) => x.name === FIREWALL_ALIAS);
+    if (a && a.content.join() === content.join()) return;
+    await upsertAlias(FIREWALL_ALIAS, 'host', content, "NetPanel: this firewall's own addresses", aliases, ch);
+  }
+
+  function saveAccess(uuid, b = {}) {
+    if (uuid) checkUuid(uuid);
+    return lock(async () => {
+      const { kind } = b;
+      if (!['protect', 'limit'].includes(kind)) throw httpError(400, 'Pick a kind of access rule');
+      const name = String(b.name || '').trim().slice(0, 255);
+      if (!name) throw httpError(400, 'Give the rule a name');
+      const subject = accessSide(b.subject, kind === 'protect' ? 'to protect' : 'to limit');
+      const only = accessSide(b.only, kind === 'protect' ? 'that may reach it' : 'it may reach', { names: kind === 'limit' });
+      const own = kind === 'protect' && lanNets().find((l) => subject.addresses.some((n) => netsOverlap(n, l.ip)));
+      if (own) throw httpError(400, `That range includes the firewall itself (${own.ip}), so DNS would stop working for everyone else. Use a smaller range.`);
+
+      const [rules, aliases] = await Promise.all([userRules(), aliasRows()]);
+      const prev = uuid ? parseAccess(rules, aliases).find((a) => a.uuid === uuid) : null;
+      if (uuid && !prev) throw httpError(404, 'Access rule not found');
+      if (prev && prev.kind !== kind) throw httpError(400, 'The kind of an access rule cannot be changed');
+
+      const ch = { alias: true, filter: true };
+      const notes = [];
+      const reserved = new Map();
+      const nets = async (side) => {
+        for (const c of side.devices) {
+          if (reserved.has(c.mac)) continue;
+          const r = await ensureReservation(c);
+          ch.dhcp ||= r.changed;
+          reserved.set(c.mac, r.ip);
+          if (c.status !== 'offline' && c.ip !== r.ip) notes.push(`${c.name || c.hostname || c.mac} still uses ${c.ip}. The rule fits once it reconnects and gets ${r.ip}.`);
+        }
+        return uniq([...side.devices.map((c) => reserved.get(c.mac)), ...side.addresses]);
+      };
+      const enabled = b.enabled !== false;
+      let subjectNets;
+      let id = uuid;
+      try {
+        subjectNets = await nets(subject);
+        const onlyNets = await nets(only);
+        if (kind === 'limit' && b.firewall !== false) {
+          await ensureFirewallAlias(aliases, ch);
+          onlyNets.push(FIREWALL_ALIAS);
+        }
+        const list = async (existing, prefix, items, text) => {
+          const alias = existing || uniqueAliasName(`${prefix}${name}`, aliases);
+          const { type, content } = addressAlias(items);
+          await upsertAlias(alias, type, content, text, aliases, ch);
+          return alias;
+        };
+        const subjectAlias = await list(prev?.subjectAlias, SUBJECT_PREFIX, subjectNets, `NetPanel: who the access rule "${name}" is about`.slice(0, 255));
+        const onlyAlias = await list(prev?.onlyAlias, ONLY_PREFIX, onlyNets, `NetPanel: the only addresses the access rule "${name}" lets through`.slice(0, 255));
+        const protect = kind === 'protect';
+        const fields = {
+          enabled: enabled ? '1' : '0', action: 'reject', quick: '1', interface: lanIds().join(','), direction: 'in', ipprotocol: 'inet', protocol: 'any',
+          source_net: protect ? onlyAlias : subjectAlias, source_not: protect ? '1' : '0',
+          destination_net: protect ? subjectAlias : onlyAlias, destination_not: protect ? '0' : '1', destination_port: '',
+          log: b.log ? '1' : '0', description: name,
+        };
+        // It only ever blocks, so the top is the safe place: no "allow" rule can come before it.
+        if (uuid) await opn.mutate(`firewall/filter/set_rule/${uuid}`, { rule: fields });
+        else id = await addRule(fields, rules, 0);
+      } catch (e) {
+        await undoCreated(ch);
+        throw e;
+      }
+      await apply(ch);
+      const dropped = enabled && b.disconnect !== false ? await killStatesIn(subjectNets) : 0;
+      await poller.refresh();
+      return { ok: true, uuid: id, dropped, note: notes.join(' ') };
+    });
+  }
+
+  /** Switches the "known devices only" rule on, but not before the firewall has the list: an empty one would cut everybody off. */
+  async function enableKnownOnly(rules) {
+    await apply({ alias: true });
+    if (!(await aliasTable(config.knownAlias)).length) {
+      throw httpError(409, 'OPNsense has not matched any known device to an IP address yet, so the rule was not switched on. Try again in a minute.');
+    }
+    const aliases = await aliasRows();
+    if (!aliases.some((a) => a.name === LOCAL_NETS_ALIAS)) {
+      await upsertAlias(LOCAL_NETS_ALIAS, 'network', LOCAL_NETS, 'NetPanel: addresses that are not the internet', aliases, {});
+      await apply({ alias: true });
+    }
+    const fields = {
+      enabled: '1', action: 'reject', quick: '1', interface: lanIds().join(','), direction: 'in', ipprotocol: 'inet46', protocol: 'any',
+      source_net: config.knownAlias, source_not: '1', destination_net: LOCAL_NETS_ALIAS, destination_not: '1', log: '1',
+      description: 'NetPanel: only known devices can use the internet',
+    };
+    const rule = rules.find((r) => isKnownOnlyRule(r, config.knownAlias));
+    if (rule) await opn.mutate(`firewall/filter/set_rule/${rule.uuid}`, { rule: fields });
+    else await addRule(fields, rules, 0);
+    await apply({ filter: true });
+  }
+
+  function setKnownOnly(b = {}) {
+    return lock(async () => {
+      const { rules, aliases, rule, on, macs: before } = await knownState();
+      const enabled = b.enabled === undefined ? on : b.enabled === true;
+      const macs =
+        b.macs === undefined
+          ? before
+          : uniq(asArray(b.macs).map((m) => String(m).trim().toLowerCase().replace(/-/g, ':')));
+      const bad = macs.find((m) => !/^([0-9a-f]{2}:){1,5}[0-9a-f]{2}$/i.test(m));
+      if (bad) throw httpError(400, `${bad} is not a MAC address`);
+      if (enabled && !macs.length) throw httpError(400, 'Pick at least one device, or nothing in your home could use the internet.');
+      if (macs.length || before.length) await upsertAlias(config.knownAlias, 'mac', macs, KNOWN_DESCR, aliases, {});
+      if (enabled) await enableKnownOnly(rules);
+      else {
+        if (on) await opn.mutate(`firewall/filter/set_rule/${rule.uuid}`, { rule: { enabled: '0' } });
+        await apply({ alias: true, filter: on });
+      }
+      await poller.refresh();
+      let dropped = 0;
+      if (enabled) {
+        for (const c of snap().clients) if (!c.known && c.status !== 'offline') dropped += await killStates(c.ip);
+      }
+      return { ok: true, dropped };
+    });
+  }
+
+  const KNOWN_DESCR = 'NetPanel: known devices, allowed to use the internet';
+
+  async function dropKnown(c, { on, macs }) {
+    const next = macs.filter((m) => m.toLowerCase() !== c.mac);
+    if (macListed(next, c.mac)) throw httpError(400, `The alias ${config.knownAlias} allows every device whose MAC starts with a shorter entry that matches this one. Edit it under Aliases.`);
+    if (on && !next.length) throw httpError(400, 'This is the last known device. Turn off "Only known devices" first.');
+    return editAliasEntries(config.knownAlias, { remove: [c.mac] });
+  }
+
+  function setKnown(mac, known, { disconnect = true } = {}) {
+    return lock(async () => {
+      const c = findClient(mac);
+      const state = await knownState();
+      const alias = known
+        ? await editAliasEntries(config.knownAlias, { add: [c.mac] }, { type: 'mac', description: KNOWN_DESCR })
+        : await dropKnown(c, state);
+      await apply({ alias });
+      const dropped = !known && state.on && disconnect ? await killStates(c.ip) : 0;
+      await poller.refresh();
+      return { ok: true, dropped };
     });
   }
 
@@ -947,12 +1237,7 @@ export function createActions({ opn, config, store, poller }) {
     checkUuid(uuid);
     const a = (await aliasRows()).find((x) => x.uuid === uuid);
     if (!a) throw httpError(404, 'Alias not found');
-    let resolved = [];
-    try {
-      resolved = ((await opn.get(`firewall/alias_util/list/${encodeURIComponent(a.name)}`)).rows || []).map((r) => r.ip).filter(Boolean);
-    } catch {
-      /* table may not exist yet */
-    }
+    const resolved = await aliasTable(a.name).catch(() => []); // table may not exist yet
     return { ...a, resolved };
   }
 
@@ -1043,6 +1328,10 @@ export function createActions({ opn, config, store, poller }) {
     setPolicyEnabled,
     deletePolicy,
     addPolicyDomains,
+    accessInfo,
+    saveAccess,
+    setKnownOnly,
+    setKnown,
     firewallInfo,
     createRule,
     updateRule,

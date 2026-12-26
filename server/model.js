@@ -1,5 +1,5 @@
 import { selected } from './opnsense.js';
-import { normMac, isIPv4, cidrContains, isRandomMac } from './util.js';
+import { normMac, isIPv4, cidrContains, isRandomMac, netsOverlap, tidyNet } from './util.js';
 
 /* ----------------------------------------------------------------- policies */
 
@@ -116,6 +116,8 @@ export function buildClients(st, store, config) {
   const aliases = parseAliases(st.aliases);
   const enforce = new Set(aliasMembers(aliases, config.enforceAlias).map(normMac).filter(Boolean));
   const paused = new Set(aliasMembers(aliases, config.noInternetAlias).map(normMac).filter(Boolean));
+  const known = aliasMembers(aliases, config.knownAlias);
+  const access = parseAccess(st.rules.filter(isUserRule).map(normalizeRule), aliases).filter((a) => a.enabled);
   const trafficFresh = now - st.at.traffic < 45_000;
 
   return [...m.values()].map((c) => {
@@ -160,6 +162,8 @@ export function buildClients(st, store, config) {
       policies: inPolicies.map((p) => p.uuid),
       enforced: enforce.has(c.mac),
       paused: paused.has(c.mac),
+      known: macListed(known, c.mac),
+      access: access.filter((a) => ips.some((ip) => a.subject.some((n) => netsOverlap(n, ip)))).map(({ uuid, kind, name }) => ({ uuid, kind, name })),
       warnings,
     };
   });
@@ -186,6 +190,69 @@ export function normalizeRule(r) {
     log: String(r.log) === '1',
     description: r.description || '',
   };
+}
+
+/** MAC aliases may hold partial addresses ("aa:bb:cc"), which match every device starting with them. */
+export const macListed = (list, mac) => list.some((m) => mac.startsWith(m.toLowerCase()));
+
+/* ------------------------------------------------------------ access rules */
+
+/**
+ * Access rules are ordinary firewall rules that block everything except one list. Each uses two
+ * aliases, recognised by their prefix: who the rule is about, and the only addresses let through.
+ *   protect: block from !only to subject   (only these may reach the camera)
+ *   limit:   block from subject to !only   (the TV may only reach these servers)
+ */
+export const SUBJECT_PREFIX = 'NP_For_';
+export const ONLY_PREFIX = 'NP_Only_';
+/** Shared alias inside an "only" list: this firewall's own addresses, so DNS keeps working. */
+export const FIREWALL_ALIAS = 'NetPanel_Firewall';
+export const isAccessAlias = (name) => name.startsWith(SUBJECT_PREFIX) || name.startsWith(ONLY_PREFIX);
+
+export function accessKind(r) {
+  const is = (end, prefix, not) => end.not === not && end.net.startsWith(prefix);
+  if (r.action === 'pass') return null;
+  if (is(r.source, ONLY_PREFIX, true) && is(r.destination, SUBJECT_PREFIX, false)) return 'protect';
+  if (is(r.source, SUBJECT_PREFIX, false) && is(r.destination, ONLY_PREFIX, true)) return 'limit';
+  return null;
+}
+
+export function parseAccess(rules, aliases) {
+  return rules.flatMap((r) => {
+    const kind = accessKind(r);
+    if (!kind) return [];
+    const [subjectEnd, onlyEnd] = kind === 'protect' ? [r.destination, r.source] : [r.source, r.destination];
+    const only = aliasMembers(aliases, onlyEnd.net);
+    return [
+      {
+        uuid: r.uuid,
+        kind,
+        name: r.description,
+        enabled: r.enabled,
+        log: r.log,
+        interfaces: r.interfaces,
+        subjectAlias: subjectEnd.net,
+        onlyAlias: onlyEnd.net,
+        subject: aliasMembers(aliases, subjectEnd.net).map(tidyNet),
+        only: only.filter((x) => x !== FIREWALL_ALIAS).map(tidyNet),
+        firewall: only.includes(FIREWALL_ALIAS),
+      },
+    ];
+  });
+}
+
+export const isKnownOnlyRule = (r, knownAlias) => r.action !== 'pass' && r.source.not && r.source.net === knownAlias;
+
+/**
+ * The firewall only sees traffic that passes through it. Devices on the same network reach each
+ * other directly, so a "protect" rule does nothing for a subject whose network holds everyone else.
+ * `lan` is [{label, net}]. Returns the networks a subject is on and whether the rule can work.
+ */
+export function accessReach(a, lan) {
+  const on = a.subject.map((s) => lan.filter((l) => netsOverlap(l.net, s)));
+  const sameNet = [...new Set(on.flat().map((l) => `${l.label} (${l.net})`))];
+  if (a.kind === 'limit' || !sameNet.length) return { sameNet, effect: 'full' };
+  return { sameNet, effect: on.every((x) => x.length === lan.length) ? 'none' : 'partial' };
 }
 
 /** The stock "Default allow LAN to any rule" (and IPv6 twin). New rules go above it. */

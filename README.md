@@ -5,6 +5,7 @@ A small web panel for the home OPNsense firewall. It covers the everyday jobs an
 - **Clients**: every device on the network, refreshed every 3 seconds, with live download/upload per device. It merges the ARP table, DHCP leases, DHCP reservations and devices it has seen before. The ARP table alone misses idle devices.
 - **Per device**: rename it, block a group of websites, pause its internet, reserve its IP, see the websites it looked up, reset its connections.
 - **Blocking**: DNS block rules (Unbound blocklists) with one-click sets for YouTube, TikTok, Facebook, Instagram, and more, plus OPNsense's ready-made lists.
+- **Access**: let only known devices use the internet, choose who can reach a device (such as a camera), and choose which servers a device can reach. Lists take devices, IP addresses and CIDR ranges.
 - **Firewall**: your rules as plain sentences ("Block from Mukta-s-A36 to anywhere"), switch on/off, reorder, and a guided editor.
 - **Aliases**: create and edit device, host, network, port and URL aliases.
 - **DNS**: live lookup log, statistics, local names (host overrides), DNS cache controls.
@@ -22,6 +23,27 @@ Blocking a website for one device needs three things in OPNsense. The device tog
 OPNsense answers names that are already in Unbound's cache **without checking per-device block rules**, and it keeps that cache across restarts unless *Flush DNS cache during reload* is on. So if another device opened YouTube a minute ago, a blocked phone can get the cached answer.
 
 NetPanel shows this on the Blocking page and offers a switch to turn flushing on. With flushing on, NetPanel restarts Unbound after every block change, so new blocks apply immediately. Sites another device opened in the last few minutes can still get through until their cache entry expires. For a block with no gaps, blocked devices need their own DNS resolver. That isn't built yet.
+
+## How access rules work
+
+| On the Access page | Firewall rule NetPanel makes |
+| --- | --- |
+| Only known devices can use the internet | block from anything *except* the `NetPanel_KnownDevices` MAC alias to anything *except* local addresses |
+| Protect a device | block from anything *except* the allowed list to the device |
+| Limit a device | block from the device to anything *except* the allowed list |
+
+- These rules only ever block, and new ones go to the top of the rule list, so an "allow" rule below them can't undo them.
+- Lists take devices, single IPs and CIDR ranges (`192.168.1.64/28`). The servers a device may reach can also be host names. Chosen devices get their IP reserved, so the rule keeps matching them.
+- "Protect" and "Limit" cover IPv4 only. "Only known devices" covers IPv4 and IPv6.
+- Known devices are recognised by MAC address, which can be copied. It keeps casual guests off the internet, but it doesn't replace a strong Wi-Fi password. A newly allowed device can take up to a minute to get online.
+
+### Protecting a camera needs a separate network
+
+A firewall can only filter traffic that passes through it. Devices on the same network (for example all of `192.168.1.0/24`) talk to each other directly through the switch or Wi-Fi, so **no OPNsense rule can keep one of them away from another**. NetPanel marks such a rule **No effect**.
+
+To protect a camera from other devices at home, put it on its own network: a VLAN (needs a switch and access point that support VLANs) or a separate OPNsense port. Then reserve its new IP on its device page. The rule follows the new IP and starts working.
+
+"Limit a device" works on a single network for everything on the internet, but the device can still reach its own network.
 
 ## Install on the home server (Docker)
 
@@ -50,8 +72,8 @@ NetPanel uses these parts of the API. Grant the matching privileges. The names i
 | Diagnostics: States (show + reset) | resetting a device's connections |
 | Reporting / Diagnostics: Traffic | live bandwidth per device and for the WAN |
 | Status: Interfaces, Gateways | network list, WAN status |
-| Firewall: Aliases | aliases, restricted / paused device lists |
-| Firewall: Rules (filter) | firewall page, pause-internet rule |
+| Firewall: Aliases | aliases, restricted / paused / known device lists, access rules |
+| Firewall: Rules (filter) | firewall page, access rules, pause-internet rule |
 | Services: Unbound DNS (settings, blocklist, overrides, reporting) | blocking, DNS log, local names |
 | Services: Dnsmasq DNS/DHCP (settings, leases) | DHCP leases and reservations |
 
@@ -80,6 +102,7 @@ NetPanel has no generic pass-through to OPNsense. The browser can only reach the
 | `LAN_INTERFACES` | auto | OPNsense interface ids holding devices, e.g. `lan,opt3` |
 | `ENFORCE_ALIAS` | `Restricted_Devices` | MAC alias used by the force-DNS rules |
 | `NO_INTERNET_ALIAS` | `NetPanel_NoInternet` | created, together with its rule, the first time you pause a device |
+| `KNOWN_ALIAS` | `NetPanel_KnownDevices` | MAC alias listing the devices that may use the internet when "Only known devices" is on |
 | `POLL_MS` | `4000` | ARP/DHCP refresh while the app is open (it slows down when nobody is watching) |
 
 ## Development

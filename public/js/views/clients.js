@@ -14,12 +14,16 @@ function subtitle(c) {
   return parts.join(' · ');
 }
 
-function ClientBadges({ c, policies }) {
+const ACCESS_BADGE = { protect: 'Protected', limit: 'Limited' };
+
+function ClientBadges({ c, policies, knownOnly }) {
   return html`${c.policies.map((u) => {
     const p = policies.find((x) => x.uuid === u);
     return html`<${Badge} tone="warn" icon="shield" title=${p?.name} key=${u}>${shortPolicy(p?.name)}<//>`;
   })}
+  ${c.access.map((a) => html`<${Badge} tone="info" icon="lock" title=${a.name} key=${a.uuid}>${ACCESS_BADGE[a.kind]}<//>`)}
   ${c.paused ? html`<${Badge} tone="bad" icon="pause">Internet paused<//>` : null}
+  ${knownOnly && !c.known ? html`<${Badge} tone="bad" icon="ban" title="Not a known device, so it can't use the internet">Not allowed online<//>` : null}
   ${c.warnings.length ? html`<${Badge} tone="bad" icon="alert" title=${c.warnings.map((w) => w.text).join('\n')}>Needs fix<//>` : null}`;
 }
 
@@ -31,16 +35,19 @@ export function ClientsView() {
   const [open, setOpen] = useState(null);
   const clients = L.clients || [];
   const policies = L.policies || [];
+  const knownOnly = !!L.overview?.knownOnly;
+  const isRestricted = (c) => c.policies.length || c.paused || c.access.length || (knownOnly && !c.known);
+  const waiting = knownOnly ? clients.filter((c) => !c.known && c.status !== 'offline').length : 0;
 
   const counts = useMemo(
     () => ({
       all: clients.length,
       online: clients.filter((c) => c.status !== 'offline').length,
       active: clients.filter((c) => c.status === 'active').length,
-      restricted: clients.filter((c) => c.policies.length || c.paused).length,
+      restricted: clients.filter(isRestricted).length,
       offline: clients.filter((c) => c.status === 'offline').length,
     }),
-    [clients],
+    [clients, knownOnly],
   );
 
   const rows = useMemo(() => {
@@ -48,7 +55,7 @@ export function ClientsView() {
     const keep = {
       all: () => true,
       online: (c) => c.status !== 'offline',
-      restricted: (c) => c.policies.length || c.paused,
+      restricted: isRestricted,
       offline: (c) => c.status === 'offline',
     }[filter];
     const r = clients.filter(keep).filter((c) => !needle || [clientLabel(c), c.hostname, c.ip, c.mac, c.vendor].join(' ').toLowerCase().includes(needle));
@@ -62,7 +69,7 @@ export function ClientsView() {
       seen: (a, b) => (b.lastSeen || 0) - (a.lastSeen || 0),
     }[sort.key];
     return [...r].sort((a, b) => cmp(a, b) * sort.dir);
-  }, [clients, q, filter, sort]);
+  }, [clients, q, filter, sort, knownOnly]);
 
   const th = (key, label, cls = '') =>
     html`<button class=${`th ${cls} ${sort.key === key ? 'sorted' : ''}`} onClick=${() => setSort((s) => ({ key, dir: s.key === key ? -s.dir : 1 }))}>
@@ -96,6 +103,7 @@ export function ClientsView() {
       <span><b>${counts.online}</b> online</span>
       <span><b>${counts.active}</b> using data now</span>
       <span><b>${counts.offline}</b> offline</span>
+      ${waiting ? html`<a href="#/access">${waiting} new, not allowed online</a>` : null}
       <span class="spacer"></span>
       <span class="live-dot"><span class=${`dot ${L.error ? 'dot-offline' : 'dot-active'}`}></span>${L.error ? 'Not updating' : 'Live, every 3 s'}</span>
     </div>
@@ -130,7 +138,7 @@ export function ClientsView() {
                 <div class="c-mrates">
                   ${c.status !== 'offline' ? html`<span>↓ ${fmtRate(c.rateIn)}</span><span>↑ ${fmtRate(c.rateOut)}</span>` : html`<span class="mono">${c.ip}</span>`}
                 </div>
-                <div class="c-badges"><${ClientBadges} c=${c} policies=${policies} /></div>
+                <div class="c-badges"><${ClientBadges} c=${c} policies=${policies} knownOnly=${knownOnly} /></div>
                 <div class="c-seen">${c.status === 'offline' ? ago(c.lastSeen) : STATUS_TEXT[c.status]}</div>
               </div>`,
             )
@@ -184,6 +192,9 @@ export function ClientDrawer({ mac, onClose }) {
 
   const setPaused = (paused) =>
     run('pause', () => api(`/clients/${enc(mac)}/internet`, { method: 'PUT', body: { paused, disconnect: reconnect } }).then(after), paused ? `Internet paused for ${label}` : `Internet back on for ${label}`);
+
+  const setKnown = (known) =>
+    run('known', () => api(`/clients/${enc(mac)}/known`, { method: 'PUT', body: { known, disconnect: reconnect } }).then(after), known ? `${label} can use the internet` : `${label} can no longer use the internet`);
 
   const fix = () => run('fix', () => api(`/clients/${enc(mac)}/fix`, { method: 'POST' }).then(after), 'Fixed');
 
@@ -253,6 +264,24 @@ export function ClientDrawer({ mac, onClose }) {
       <div>
         <div class="section-title">Restrictions</div>
         <div>
+          ${L.overview?.knownOnly
+            ? html`<div class="opt-row">
+                <span class="opt-text">
+                  <div class="opt-title">Known device</div>
+                  <div class="opt-sub">${c.known ? 'It may use the internet' : "It can't use the internet until you allow it"}</div>
+                </span>
+                <${Toggle} label="Known device, may use the internet" checked=${c.known} busy=${busy === 'known'} onChange=${setKnown} />
+              </div>`
+            : null}
+          ${c.access.map(
+            (a) => html`<div class="opt-row" key=${a.uuid}>
+              <span class="opt-text">
+                <div class="opt-title">${a.kind === 'protect' ? 'Only chosen devices can reach it' : 'Can only reach chosen servers'}</div>
+                <div class="opt-sub">${a.name}</div>
+              </span>
+              <a class="btn btn-secondary btn-sm" href=${`#/access/${a.uuid}`}>Edit</a>
+            </div>`,
+          )}
           ${selectable.map(
             (p) => html`<div class="opt-row" key=${p.uuid}>
               <span class="opt-text">
