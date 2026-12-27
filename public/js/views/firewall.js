@@ -79,7 +79,7 @@ export function FirewallView() {
     <div class="page-head">
       <div>
         <h1>Firewall</h1>
-        <p>Rules run from top to bottom and the first one that matches wins. New rules go above the "Default allow" rule so they take effect.</p>
+        <p>Rules run from top to bottom and the first one that matches wins. New rules go above the "Default allow" rule so they take effect. To choose who can reach a device or what it can reach, use <a href="#/access">Access</a>.</p>
       </div>
       <div class="page-actions"><${Button} variant="primary" icon="plus" onClick=${() => setEdit({})} disabled=${!data}>New rule<//></div>
     </div>
@@ -103,7 +103,7 @@ export function FirewallView() {
                   <div class="rule-actions">
                     <${IconButton} icon="arrowUp" label="Move up" size=${16} disabled=${i === 0 || !!busy} onClick=${() => move(r, 'up')} />
                     <${IconButton} icon="arrowDown" label="Move down" size=${16} disabled=${i === rules.length - 1 || !!busy} onClick=${() => move(r, 'down')} />
-                    <${IconButton} icon="edit" label="Edit" size=${16} onClick=${() => setEdit(r)} />
+                    <${IconButton} icon="edit" label="Edit" size=${16} onClick=${() => (r.access ? (location.hash = `#/access/${r.uuid}`) : setEdit(r))} />
                     <${IconButton} icon="trash" label="Delete" size=${16} disabled=${busy === `d:${r.uuid}`} onClick=${() => remove(r)} />
                   </div>
                 </div>`,
@@ -165,7 +165,7 @@ function blankForm(lan) {
     protocol: 'any',
     ipprotocol: 'inet',
     source: { type: 'net', iface: lan, not: false, devices: [], alias: '', address: '' },
-    destination: { type: 'any', not: false, alias: '', address: '', iface: lan },
+    destination: { type: 'any', not: false, devices: [], alias: '', address: '', iface: lan },
     port: '',
     position: 'beforeAllow',
     log: false,
@@ -224,6 +224,7 @@ function EndpointEditor({ title, value, onChange, data, clients, kind }) {
           { value: 'any', label: 'Anywhere (internet and local)' },
           { value: 'self', label: 'This firewall' },
           { value: 'net', label: 'A whole network' },
+          { value: 'devices', label: 'Chosen devices' },
           { value: 'alias', label: 'An alias' },
           { value: 'address', label: 'IP address, range or host name' },
         ];
@@ -249,7 +250,7 @@ function EndpointEditor({ title, value, onChange, data, clients, kind }) {
         </select>`
       : null}
     ${value.type === 'address'
-      ? html`<input class="input mono" value=${value.address} placeholder=${kind === 'source' ? '192.168.1.50 or 192.168.1.0/24' : '1.2.3.4, 10.0.0.0/8 or example.com'} onInput=${(e) => set({ address: e.target.value })} />
+      ? html`<input class="input mono" value=${value.address} placeholder=${kind === 'source' ? '192.168.1.50 or 192.168.1.0/24' : '1.2.3.4 10.0.0.0/8 example.com'} onInput=${(e) => set({ address: e.target.value })} />
           <span class="field-hint">Several entries? Separate them with spaces. NetPanel puts them in a helper alias for you.</span>`
       : null}
     ${value.type !== 'any'
@@ -276,7 +277,7 @@ function RuleEditor({ rule, data, clients, onClose, onSaved }) {
     setErr('');
     if (!f.description.trim()) return setErr('Give the rule a short description.');
     if (!f.interfaces.length) return setErr('Pick at least one network.');
-    if (f.source.type === 'devices' && !f.source.devices.length) return setErr('Pick at least one device.');
+    if ([f.source, f.destination].some((e) => e.type === 'devices' && !e.devices.length)) return setErr('Pick at least one device.');
     if (f.port && !['TCP', 'UDP', 'TCP/UDP'].includes(f.protocol)) return setErr('Ports only work with TCP and/or UDP.');
     const r = await run('save', () => api(isNew ? '/firewall/rules' : `/firewall/rules/${rule.uuid}`, { method: isNew ? 'POST' : 'PUT', body: f }), isNew ? 'Rule added and applied' : 'Rule saved and applied');
     if (r) onSaved();

@@ -210,6 +210,50 @@ export function normDomain(s) {
   return /^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/.test(d) ? d : null;
 }
 
+/** Like normDomain, but refuses mistyped addresses such as 192.168.1.300. */
+export function normHost(s) {
+  const d = normDomain(s);
+  return d && !/\.\d+$/.test(d) ? d : null;
+}
+
+/* Address ranges. Mirrors server/util.js, which has the final say. */
+const isIPv4 = (s) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s) && s.split('.').every((o) => Number(o) <= 255);
+const intToIp = (n) => [24, 16, 8, 0].map((s) => Math.floor(n / 2 ** s) % 256).join('.');
+
+/** "192.168.1.5/24", "10.0.0.7" or "10.0.0.5-10.0.0.9" -> [first, last] as integers, or null. */
+export function ipRange(s) {
+  const v = String(s || '').trim();
+  const ends = v.split('-');
+  if (ends.length === 2) {
+    if (!ends.every(isIPv4)) return null;
+    const [lo, hi] = ends.map(ipNum);
+    return lo <= hi ? [lo, hi] : null;
+  }
+  const m = v.match(/^([\d.]+)(?:\/(\d{1,2}))?$/);
+  if (!m || !isIPv4(m[1]) || Number(m[2] ?? 32) > 32) return null;
+  const size = 2 ** (32 - Number(m[2] ?? 32));
+  const lo = Math.floor(ipNum(m[1]) / size) * size;
+  return [lo, lo + size - 1];
+}
+/** "192.168.1.5/24" -> "192.168.1.0/24"; null when it is not an address or range. */
+export function tidyNet(s) {
+  const r = ipRange(s);
+  if (!r) return null;
+  const bits = Math.log2(r[1] - r[0] + 1);
+  if (!Number.isInteger(bits) || r[0] % 2 ** bits !== 0) return r.map(intToIp).join('-');
+  return bits ? `${intToIp(r[0])}/${32 - bits}` : intToIp(r[0]);
+}
+export function netsOverlap(a, b) {
+  const x = ipRange(a);
+  const y = ipRange(b);
+  return !!x && !!y && x[0] <= y[1] && y[0] <= x[1];
+}
+/** "192.168.1.64/28" -> "192.168.1.64 to 192.168.1.79 (16 addresses)"; empty for a single address. */
+export function rangeText(s) {
+  const r = ipRange(s);
+  return r && r[1] > r[0] ? `${intToIp(r[0])} to ${intToIp(r[1])} (${(r[1] - r[0] + 1).toLocaleString()} addresses)` : '';
+}
+
 /** Best-effort "site" for a host name: m.youtube.com -> youtube.com, www.bbc.co.uk -> bbc.co.uk */
 export function baseDomain(host) {
   const p = String(host || '').split('.');

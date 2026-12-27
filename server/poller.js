@@ -1,5 +1,5 @@
 import { normMac, isIPv4, cidrNetwork, isPrivate4 } from './util.js';
-import { buildClients, parsePolicies } from './model.js';
+import { buildClients, parsePolicies, isUserRule, normalizeRule, isKnownOnlyRule } from './model.js';
 
 /**
  * Collects state from OPNsense in the background so browsers only read a cache.
@@ -14,6 +14,7 @@ export function createPoller({ opn, config, store }) {
     leases: [],
     hosts: [],
     aliases: [],
+    rules: [],
     ub: null,
     gateways: [],
     ifaces: [],
@@ -61,16 +62,18 @@ export function createPoller({ opn, config, store }) {
   }
 
   async function slow() {
-    const [hosts, ub, aliases, gw, ifinfo] = await Promise.all([
+    const [hosts, ub, aliases, rules, gw, ifinfo] = await Promise.all([
       opn.get('dnsmasq/settings/search_host'),
       opn.get('unbound/settings/get'),
       opn.get('firewall/alias/search_item'),
+      opn.get('firewall/filter/search_rule'),
       opn.get('routes/gateway/status').catch(() => null),
       opn.get('interfaces/overview/interfaces_info'),
     ]);
     st.hosts = hosts.rows || [];
     st.ub = ub;
     st.aliases = aliases.rows || [];
+    st.rules = rules.rows || [];
     st.gateways = gw?.items || [];
     st.ifaces = (ifinfo.rows || [])
       .filter((r) => r.identifier)
@@ -79,6 +82,7 @@ export function createPoller({ opn, config, store }) {
         device: r.device,
         label: r.description || r.identifier,
         nets: (r.ipv4 || []).map((x) => x.ipaddr).filter(Boolean),
+        ipv6: (r.ipv6 || []).some((x) => /^[23]/.test(x.ipaddr || '')), // has a public IPv6 address
         gateways: r.gateways || [],
         status: r.status,
       }));
@@ -202,6 +206,7 @@ export function createPoller({ opn, config, store }) {
         errors: { ...st.errors },
         at: { ...st.at },
         lan: st.lan.ids.map((id) => ({ id, label: st.ifaces.find((i) => i.id === id)?.label || id })),
+        knownOnly: st.rules.filter(isUserRule).map(normalizeRule).some((r) => r.enabled && isKnownOnlyRule(r, config.knownAlias)),
         enforceAlias: config.enforceAlias,
         noInternetAlias: config.noInternetAlias,
       },

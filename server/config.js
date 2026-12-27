@@ -74,6 +74,8 @@ export const config = {
   enforceAlias: env.ENFORCE_ALIAS || 'Restricted_Devices',
   // MAC alias + rule NetPanel creates the first time you pause a device's internet.
   noInternetAlias: env.NO_INTERNET_ALIAS || 'NetPanel_NoInternet',
+  // MAC alias listing the devices that may use the internet when "only known devices" is on.
+  knownAlias: env.KNOWN_ALIAS || 'NetPanel_KnownDevices',
   pollMs: Math.max(2000, int(env.POLL_MS, 4000)),
   idlePollMs: Math.max(5000, int(env.IDLE_POLL_MS, 30000)),
 };
@@ -89,5 +91,6 @@ export function validateConfig() {
   }
   if (!/^[A-Za-z0-9_]{1,32}$/.test(config.enforceAlias)) errs.push('ENFORCE_ALIAS is not a valid alias name');
   if (!/^[A-Za-z0-9_]{1,32}$/.test(config.noInternetAlias)) errs.push('NO_INTERNET_ALIAS is not a valid alias name');
+  if (!/^[A-Za-z0-9_]{1,31}$/.test(config.knownAlias)) errs.push('KNOWN_ALIAS is not a valid alias name');
   return errs;
 }

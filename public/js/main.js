@@ -4,6 +4,7 @@ import { Icon, Logo, Toasts, ConfirmHost, Spinner } from './ui.js';
 import { LoginView } from './views/login.js';
 import { ClientsView } from './views/clients.js';
 import { BlockingView } from './views/blocking.js';
+import { AccessView } from './views/access.js';
 import { FirewallView } from './views/firewall.js';
 import { AliasesView } from './views/aliases.js';
 import { DnsView } from './views/dns.js';
@@ -11,6 +12,7 @@ import { DnsView } from './views/dns.js';
 const ROUTES = [
   { id: 'clients', label: 'Clients', icon: 'devices', view: ClientsView },
   { id: 'blocking', label: 'Blocking', icon: 'shield', view: BlockingView },
+  { id: 'access', label: 'Access', icon: 'lock', view: AccessView },
   { id: 'firewall', label: 'Firewall', icon: 'wall', view: FirewallView },
   { id: 'aliases', label: 'Aliases', icon: 'tag', view: AliasesView },
   { id: 'dns', label: 'DNS', icon: 'globe', view: DnsView },

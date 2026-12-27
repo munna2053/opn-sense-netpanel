@@ -1558,6 +1558,40 @@ details.adv > div {
   }
 }
 
+/* ----------------------------------------------------------- access */
+.access {
+  gap: 26px;
+}
+.access-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 10px;
+}
+.access-head h2 {
+  font-size: 16px;
+}
+.access-head .btn {
+  flex: none;
+}
+@media (min-width: 861px) {
+  .access .rules .trow {
+    grid-template-columns: 40px 96px minmax(0, 1fr) auto;
+  }
+}
+a.btn {
+  text-decoration: none;
+}
+.access-note {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.access-warn {
+  margin-top: 8px;
+}
+
 /* ------------------------------------------------------- responsive */
 @media (max-width: 1080px) {
   .rates span {
